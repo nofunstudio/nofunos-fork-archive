@@ -19,6 +19,8 @@ const FAVICON_CACHE_CAPACITY = 512;
 const ICON_SOURCE_SCAN_BYTES = 128 * 1024;
 const FAVICON_POSITIVE_CACHE_TTL = Duration.minutes(10);
 const FAVICON_NEGATIVE_CACHE_TTL = Duration.minutes(1);
+// A workspace folder that no longer exists is not going to grow a favicon; do not look again soon.
+const FAVICON_MISSING_WORKSPACE_TTL = Duration.minutes(15);
 
 function faviconCacheKey(cwd: string, faviconPath?: string): string {
   return `${faviconPath ?? ""}\0${cwd}`;
@@ -340,7 +342,7 @@ export const make = Effect.gen(function* () {
           value === null ? FAVICON_NEGATIVE_CACHE_TTL : FAVICON_POSITIVE_CACHE_TTL,
         onFailure: (cause) =>
           Option.exists(Cause.findErrorOption(cause), isMissingWorkspaceRoot)
-            ? FAVICON_NEGATIVE_CACHE_TTL
+            ? FAVICON_MISSING_WORKSPACE_TTL
             : Duration.zero,
       }),
     },

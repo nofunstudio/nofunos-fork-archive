@@ -57,6 +57,8 @@ import {
   MCP_HTTP_PATH,
 } from "./httpCors.ts";
 import { requestUrl } from "./requestUrl.ts";
+import { httpHasDeadline, resolveRequestDeadline } from "./requestDeadline.ts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
 const OTLP_TRACES_PROXY_PATH = "/api/observability/v1/traces";
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -430,6 +432,45 @@ const layerUntracedRequests = Layer.succeed(HttpMiddleware.TracerDisabledWhen)((
 const SIGNED_URL_ROUTE_OPTIONS = { redactedParams: ["*"] };
 
 export const withUntracedRequests = Layer.provide(layerUntracedRequests);
+
+/**
+ * A request that has not produced a response within the deadline is answered 504, so a client
+ * never waits minutes on a stuck server. Sockets, event streams and proxies hold requests open on
+ * purpose and are left alone, as is everything when T3CODE_REQUEST_TIMEOUT_SECONDS is 0.
+ */
+export const layerRequestDeadline = Layer.unwrap(
+  Effect.gen(function* () {
+    const deadline = resolveRequestDeadline(yield* HostProcess.Environment);
+    if (deadline === undefined) return Layer.empty;
+    return HttpRouter.middleware(
+      (httpEffect) =>
+        Effect.gen(function* () {
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          if (
+            !httpHasDeadline({
+              url: request.url,
+              upgrade: request.headers["upgrade"],
+              accept: request.headers["accept"],
+            })
+          ) {
+            return yield* httpEffect;
+          }
+          return yield* httpEffect.pipe(
+            Effect.timeoutOrElse({
+              duration: deadline,
+              orElse: () =>
+                Effect.logWarning("request deadline exceeded", {
+                  kind: "http",
+                  method: request.method,
+                  path: request.url.split("?")[0],
+                }).pipe(Effect.as(HttpServerResponse.text("Request timed out.", { status: 504 }))),
+            }),
+          );
+        }),
+      { global: true },
+    );
+  }),
+);
 
 // Request spans otherwise parent to the server's lifetime span, so every request shares one trace id.
 export const withRootRequestSpans = <A, E, R>(layer: Layer.Layer<A, E, R>) =>

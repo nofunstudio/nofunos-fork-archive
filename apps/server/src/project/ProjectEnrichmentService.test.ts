@@ -11,6 +11,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ProjectEnrichment from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
+import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 
 const identity = (workspaceRoot: string, version = 1): RepositoryIdentity => ({
@@ -387,4 +388,52 @@ it.effect("keeps a lookup's identity when another root is invalidated mid-flight
       assert.equal(expired.repositoryIdentity?.canonicalKey, "example.test/v1/widgets");
     }).pipe(Effect.provide(layer(layerMetadata)));
   }),
+);
+
+it.effect(
+  "remembers a missing workspace instead of looking it up again on every project read",
+  () =>
+    Effect.gen(function* () {
+      const lookups = yield* Ref.make(0);
+      const layerMetadata = Layer.merge(
+        Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+          resolve: (workspaceRoot) => Effect.succeed(identity(workspaceRoot)),
+        }),
+        Layer.succeed(ProjectFaviconResolver.ProjectFaviconResolver, {
+          invalidate: () => Effect.void,
+          resolvePath: (workspaceRoot) =>
+            Ref.update(lookups, (count) => count + 1).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new ProjectFaviconResolver.ProjectFaviconResolutionError({
+                    operation: "normalize-workspace",
+                    workspaceRoot,
+                    cause: new WorkspacePaths.WorkspaceRootNotExistsError({
+                      workspaceRoot,
+                      normalizedWorkspaceRoot: workspaceRoot,
+                    }),
+                  }),
+                ),
+              ),
+            ),
+        }),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* ProjectEnrichment.ProjectEnrichmentService;
+        // The shell reads every project every few seconds; this was one lookup per read.
+        for (let read = 0; read < 12; read++) {
+          yield* service.request("/deleted-project");
+          yield* Effect.yieldNow;
+          yield* TestClock.adjust(Duration.seconds(10));
+        }
+        assert.equal(yield* Ref.get(lookups), 1);
+        // Long after, a folder that came back is looked at again.
+        yield* TestClock.adjust(Duration.minutes(16));
+        yield* service.request("/deleted-project");
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust(Duration.seconds(1));
+        assert.equal(yield* Ref.get(lookups), 2);
+      }).pipe(Effect.provide(layer(layerMetadata)));
+    }),
 );

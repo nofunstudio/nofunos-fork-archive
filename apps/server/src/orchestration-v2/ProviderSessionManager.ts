@@ -68,6 +68,7 @@ import {
 } from "./RestartBackgroundNote.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { makeLatestWinsBatcher } from "./LatestWinsBatcher.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -101,6 +102,8 @@ const isOwnBusyTurn = (turnKey: string, own: OwnBusyTurns) =>
 const UNLOAD_THREAD_TIMEOUT_MS = 10 * 1000;
 // Providers can announce a retry and never resume. Longer than any adapter's own stall handling.
 const PROVIDER_RETRY_STALL_TIMEOUT = Duration.minutes(15);
+// How long a provider session's status update waits so a burst of them is written together.
+const PROVIDER_SESSION_UPDATE_BATCH_INTERVAL = Duration.millis(250);
 type ProviderErrorItem = Extract<OrchestrationV2TurnItem, { readonly type: "error" }>;
 type ProviderRetryItem = ProviderErrorItem & {
   readonly providerTurnId: ProviderTurnId;
@@ -362,6 +365,8 @@ export interface ProviderSessionManagerV2LayerOptions {
   readonly idleTimeoutMs?: number;
   readonly maxIdlePinMs?: number;
   readonly configureMcp?: boolean;
+  /** How long a session's status update waits to be written with the others; zero writes at once. */
+  readonly sessionUpdateBatchMs?: number;
 }
 
 function releaseStatusFor(
@@ -762,16 +767,18 @@ export const layerWithOptions = (
       const cancelIdleFiber = (fiber: Fiber.Fiber<void, never> | null) =>
         fiber === null ? Effect.void : Fiber.interrupt(fiber).pipe(Effect.ignore);
 
-      const writeProviderSessionEvents = Effect.fn(
-        "ProviderSessionManager.writeProviderSessionEvents",
-      )(function* (input: {
+      interface ProviderSessionEventsInput {
         readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
         readonly threadIds: Iterable<ThreadId>;
         readonly type: "provider-session.attached" | "provider-session.updated";
         readonly payload: OrchestrationV2ProviderSession;
-      }) {
+      }
+
+      const makeProviderSessionEvents = Effect.fn(
+        "ProviderSessionManager.makeProviderSessionEvents",
+      )(function* (input: ProviderSessionEventsInput) {
         const now = yield* DateTime.now;
-        const events = yield* Effect.forEach(input.threadIds, (threadId) =>
+        return yield* Effect.forEach(input.threadIds, (threadId) =>
           Effect.gen(function* () {
             return {
               id: yield* idAllocator.allocate.event({
@@ -787,6 +794,38 @@ export const layerWithOptions = (
             } satisfies OrchestrationV2DomainEvent;
           }),
         );
+      });
+
+      // Status updates are snapshots: only the newest per session matters, and a busy session
+      // sends them in bursts. They wait one tick and every session's newest goes out in a single
+      // write, so a burst is one transaction instead of one per update.
+      const pendingSessionUpdates = yield* makeLatestWinsBatcher<
+        ProviderSessionId,
+        ProviderSessionEventsInput
+      >({
+        interval:
+          options.sessionUpdateBatchMs === undefined
+            ? PROVIDER_SESSION_UPDATE_BATCH_INTERVAL
+            : Duration.millis(Math.max(0, options.sessionUpdateBatchMs)),
+        flush: (inputs) =>
+          Effect.forEach(inputs, makeProviderSessionEvents).pipe(
+            Effect.flatMap((groups) => {
+              const events = groups.flat();
+              return events.length > 0 ? eventSink.write({ events }) : Effect.void;
+            }),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("orchestration-v2.driver-session.status-persist-failed", { cause }),
+            ),
+          ),
+        onFailure: () => Effect.void,
+      });
+
+      const writeProviderSessionEvents = Effect.fn(
+        "ProviderSessionManager.writeProviderSessionEvents",
+      )(function* (input: ProviderSessionEventsInput) {
+        // A direct write is newer than any status update still waiting for its tick.
+        yield* pendingSessionUpdates.discard(input.runtime.providerSessionId);
+        const events = yield* makeProviderSessionEvents(input);
         if (events.length > 0) {
           yield* eventSink.write({ events });
         }
@@ -2731,9 +2770,9 @@ export const layerWithOptions = (
           if (current?.runtime !== entry.runtime) {
             return;
           }
-          yield* writeProviderSessionEvents({
+          yield* pendingSessionUpdates.submit(entry.runtime.providerSessionId, {
             runtime: entry.runtime,
-            threadIds: current.attachedThreadIds,
+            threadIds: [...current.attachedThreadIds],
             type: "provider-session.updated",
             payload: event.providerSession,
           });

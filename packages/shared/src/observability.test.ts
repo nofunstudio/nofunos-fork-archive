@@ -14,6 +14,7 @@ import * as Ref from "effect/Ref";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
+import * as TestClock from "effect/testing/TestClock";
 import type { OtlpTracer } from "effect/observability";
 
 import {
@@ -28,6 +29,7 @@ import {
   OtlpHeadersFromString,
   truncateTraceAttributes,
   processServiceInstanceId,
+  isDroppableFastSpan,
 } from "./observability.ts";
 
 describe("processServiceInstanceId", () => {
@@ -137,6 +139,56 @@ describe("truncateTraceAttributes", () => {
     assert.equal(error.nested[0]?.length, 500 + "…[truncated]".length);
     assert.equal(attributes.error.stack, stack);
   });
+});
+
+describe("fast span dropping", () => {
+  it("drops only fast, successful spans of the noisy kinds", () => {
+    assert.isTrue(isDroppableFastSpan("sqlite", 1, true, 50));
+    assert.isTrue(isDroppableFastSpan("ProjectFaviconResolver.resolvePath", 2, true, 50));
+    assert.isTrue(isDroppableFastSpan("ClaudeAgentSdkQueryRunner.trackDescendants", 49, true, 50));
+    // Slow, failed, unrelated and disabled all stay.
+    assert.isFalse(isDroppableFastSpan("sqlite", 50, true, 50));
+    assert.isFalse(isDroppableFastSpan("sqlite", 1, false, 50));
+    assert.isFalse(isDroppableFastSpan("orchestrationV2.EventSink.write", 1, true, 50));
+    assert.isFalse(isDroppableFastSpan("sqlite", 1, true, 0));
+  });
+
+  it.effect(
+    "keeps slow and failed spans of a noisy kind and drops the fast ones from the file",
+    () =>
+      Effect.gen(function* () {
+        const records: Array<EffectTraceRecord> = [];
+        const tracer = yield* makeLocalFileTracer({
+          filePath: "unused",
+          maxBytes: 1024,
+          maxFiles: 1,
+          batchWindowMs: 10_000,
+          sink: {
+            filePath: "unused",
+            push: (record) => {
+              if (record.type === "effect-span") records.push(record);
+            },
+            flush: Effect.void,
+            flushSync: () => {},
+            close: () => Effect.void,
+          },
+        });
+        const run = (name: string, work: Effect.Effect<unknown, string>) =>
+          work.pipe(
+            Effect.withSpan(name),
+            Effect.ignore,
+            Effect.provideService(Tracer.Tracer, tracer),
+          );
+        yield* run("sqlite", Effect.void);
+        yield* run("sqlite", Effect.fail("boom"));
+        yield* run("sqlite", TestClock.adjust(80));
+        yield* run("orchestrationV2.EventSink.write", Effect.void);
+        assert.deepStrictEqual(
+          records.map((record) => `${record.name}:${record.exit._tag}`),
+          ["sqlite:Failure", "sqlite:Success", "orchestrationV2.EventSink.write:Success"],
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });
 
 describe("observability", () => {
