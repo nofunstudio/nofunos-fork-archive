@@ -1,0 +1,13 @@
+{
+  "label": "stock",
+  "first_healthy_ms": 10957,
+  "health_idle": { "median_ms": 8, "p95_ms": 93, "max_ms": 715 },
+  "health_under_cli_load": { "samples": 30, "median_ms": 2, "p95_ms": 6, "max_ms": 8 },
+  "trace_bytes_in_120s": 20026882,
+  "trace_spans_in_120s": 34541,
+  "cli_calls": 30,
+  "cli_errors": 0,
+  "thread_list": "350 eb13bb62c4dba587",
+  "three_threads_sha": ["0d88f090d99b7213", "832767ed1a6c38da", "bfb446e7c9e0a98a"],
+  "server_stderr_bytes": 0
+}

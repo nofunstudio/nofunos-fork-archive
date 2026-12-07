@@ -1,0 +1,13 @@
+{
+  "label": "new-quiet",
+  "first_healthy_ms": 30464,
+  "health_idle": { "median_ms": 20, "p95_ms": 82, "max_ms": 542 },
+  "health_under_cli_load": { "samples": 7, "median_ms": 6, "p95_ms": 36, "max_ms": 69 },
+  "trace_bytes_in_120s": 0,
+  "trace_spans_in_120s": 0,
+  "cli_calls": 7,
+  "cli_errors": 0,
+  "thread_list": "350 eb13bb62c4dba587",
+  "three_threads_sha": ["70e2b76851e80dcb", "41b52c563a805570", "01c097c526951e8f"],
+  "server_stderr_bytes": 159
+}
