@@ -5,6 +5,7 @@ import {
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
+import { makeSharedProcessTable } from "./SharedProcessTable.ts";
 import { claudeTaskOutputRoot, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
 import {
   dynamicToolTitle,
@@ -399,6 +400,11 @@ const CLAUDE_STDERR_TAIL_LENGTH = 2_048;
 const CLAUDE_STDERR_DRAIN_TIMEOUT = Duration.seconds(1);
 // How often the CLI's process tree is recorded when no agent scope will stop what it leaves.
 const CLAUDE_DESCENDANT_POLL = "1 second";
+// Every query polls, but they share one `ps` scan: a table this recent serves any of them, so the
+// number of scans does not grow with the number of live threads.
+const CLAUDE_PROCESS_TABLE_SHARED_MAX_AGE_MS = 2_000;
+// A CLI that exited or a session that closed needs a table read after it, never a recent one.
+const CLAUDE_PROCESS_TABLE_EXIT_MAX_AGE_MS = 0;
 // Claude Code's refusal of bypassPermissions as root, which it explains only on stderr.
 const CLAUDE_ROOT_REFUSAL =
   "--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons";
@@ -533,6 +539,7 @@ function claudeDescendants(
 export function makeClaudeDescendantTracker(
   cliPid: number,
   readProcessTable: Effect.Effect<ReadonlyArray<ClaudeProcessRow>>,
+  readProcessTableAtExit: Effect.Effect<ReadonlyArray<ClaudeProcessRow>> = readProcessTable,
 ) {
   const tracked = new Map<string, ClaudeProcessRow>();
   const identity = (row: ClaudeProcessRow) => `${row.pid} ${row.started}`;
@@ -541,8 +548,8 @@ export function makeClaudeDescendantTracker(
   const reading = Semaphore.makeUnsafe(1);
   // After exit the CLI's pid may belong to an unrelated process, so only tracked jobs are roots.
   const refresh = Effect.fn("ClaudeAgentSdkQueryRunner.trackDescendants")(
-    function* (cliRunning: boolean) {
-      const rows = yield* readProcessTable;
+    function* (cliRunning: boolean, current = !cliRunning) {
+      const rows = yield* current ? readProcessTableAtExit : readProcessTable;
       const running = new Set(rows.map(identity));
       // `ps -A` lists itself, so no rows is a failed read.
       if (rows.length === 0) return running;
@@ -559,6 +566,8 @@ export function makeClaudeDescendantTracker(
   return {
     tracked: tracked as ReadonlyMap<string, ClaudeProcessRow>,
     refresh: refresh(true).pipe(Effect.asVoid),
+    /** The same read, from a table scanned after this call, for a session that is closing. */
+    refreshNow: refresh(true, true).pipe(Effect.asVoid),
     /** Reads the table after the CLI exited: what it left that is still the same process. */
     leftovers: refresh(false).pipe(
       Effect.map((running) => [...tracked.values()].filter((row) => running.has(identity(row)))),
@@ -1524,23 +1533,33 @@ export const layerQueryRunner: Layer.Layer<
     const hostEnvironment = yield* HostProcess.Environment;
     const portDiscovery = yield* PortScanner.PortDiscovery;
     const processRunner = yield* ProcessRunner.make();
-    const readProcessTable = processRunner
-      .run({ command: "ps", args: ["-A", "-o", "pid=,ppid=,pgid=,lstart="], timeout: "5 seconds" })
-      .pipe(
-        Effect.map((result) => (result.code === 0 ? parseClaudeProcessTable(result.stdout) : [])),
-        Effect.orElseSucceed(() => []),
-      );
+    const sharedProcessTable = makeSharedProcessTable(
+      processRunner
+        .run({
+          command: "ps",
+          args: ["-A", "-o", "pid=,ppid=,pgid=,lstart="],
+          timeout: "5 seconds",
+        })
+        .pipe(
+          Effect.map((result) => (result.code === 0 ? parseClaudeProcessTable(result.stdout) : [])),
+          Effect.orElseSucceed(() => []),
+        ),
+    );
+    const readProcessTable = sharedProcessTable.readWithin(CLAUDE_PROCESS_TABLE_SHARED_MAX_AGE_MS);
+    const readProcessTableAtExit = sharedProcessTable.readWithin(
+      CLAUDE_PROCESS_TABLE_EXIT_MAX_AGE_MS,
+    );
     // Without an agent scope, a job that left the CLI's group escapes the group kill and is
     // re-parented once the CLI exits. So the CLI's tree is recorded while it runs, and what is
     // still the same process (pid and start time) is stopped after it exits.
     const trackDescendants = (cliPid: number) => {
-      const tracker = makeClaudeDescendantTracker(cliPid, readProcessTable);
+      const tracker = makeClaudeDescendantTracker(cliPid, readProcessTable, readProcessTableAtExit);
       const stop = tracker.leftovers.pipe(
         Effect.map((rows) => {
           for (const row of rows) killClaudeDescendant(row);
         }),
       );
-      return { refresh: tracker.refresh, stop };
+      return { refresh: tracker.refresh, refreshNow: tracker.refreshNow, stop };
     };
 
     // The open span below is the tracing boundary for both attempts.
@@ -1652,7 +1671,7 @@ export const layerQueryRunner: Layer.Layer<
               child.once("exit", () =>
                 runFork(Fiber.interrupt(polling).pipe(Effect.andThen(tracker.stop))),
               );
-              refreshDescendants = tracker.refresh;
+              refreshDescendants = tracker.refreshNow;
             }
             return child;
           }

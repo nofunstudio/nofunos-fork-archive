@@ -183,6 +183,48 @@ export interface TraceSink {
 export interface LocalFileTracerOptions extends TraceSinkOptions {
   readonly delegate?: Tracer.Tracer;
   readonly sink?: TraceSink;
+  /**
+   * Fast, successful spans of the noisy leaf kinds in FAST_SPAN_NAMES are left out of the file;
+   * errors, slow spans and every other kind are always kept. Zero keeps everything.
+   */
+  readonly fastSpanDropMs?: number;
+}
+
+export const DEFAULT_FAST_SPAN_DROP_MS = 50;
+
+// High-volume spans that are almost always a few milliseconds and say nothing when they succeed
+// quickly: raw SQL, process scans, and per-project reads that run on every shell refresh.
+const FAST_SPAN_NAMES: ReadonlySet<string> = new Set([
+  "sqlite",
+  "sql.transaction",
+  "BEGIN",
+  "COMMIT",
+  "ROLLBACK",
+  "SAVEPOINT",
+  "processRunner.runProcessCore",
+  "ClaudeAgentSdkQueryRunner.trackDescendants",
+  "WorkspacePaths.resolveRelativePathWithinRoot",
+  "ProjectService.hydrate",
+  "ProjectService.syncFolders",
+  "ProjectionStore.isNodeStored",
+  "ServerSecretStore.get",
+]);
+const FAST_SPAN_PREFIXES: ReadonlyArray<string> = [
+  "ProjectFaviconResolver.",
+  "ProjectEnrichmentService.",
+  "SAVEPOINT ",
+  "RELEASE ",
+];
+
+/** Whether a finished span is one of the quiet, fast kinds that is not worth a line in the trace file. */
+export function isDroppableFastSpan(
+  name: string,
+  durationMs: number,
+  succeeded: boolean,
+  dropBelowMs: number,
+): boolean {
+  if (dropBelowMs <= 0 || !succeeded || durationMs >= dropBelowMs) return false;
+  return FAST_SPAN_NAMES.has(name) || FAST_SPAN_PREFIXES.some((prefix) => name.startsWith(prefix));
 }
 
 type OtlpSpan = OtlpTracer.ScopeSpan["spans"][number];
@@ -597,14 +639,17 @@ class LocalFileSpan implements Tracer.Span {
   events: Array<[name: string, startTime: bigint, attributes: Record<string, unknown>]>;
   private readonly delegate: Tracer.Span;
   private readonly push: (record: EffectTraceRecord) => void;
+  private readonly fastSpanDropMs: number;
 
   constructor(
     options: Parameters<Tracer.Tracer["span"]>[0],
     delegate: Tracer.Span,
     push: (record: EffectTraceRecord) => void,
+    fastSpanDropMs: number = 0,
   ) {
     this.delegate = delegate;
     this.push = push;
+    this.fastSpanDropMs = fastSpanDropMs;
     this.name = delegate.name;
     this.spanId = delegate.spanId;
     this.traceId = delegate.traceId;
@@ -632,7 +677,15 @@ class LocalFileSpan implements Tracer.Span {
     };
     this.delegate.end(endTime, redactExitCredentials(traceExit));
 
-    if (this.sampled) {
+    if (
+      this.sampled &&
+      !isDroppableFastSpan(
+        this.name,
+        Number(endTime - this.status.startTime) / 1_000_000,
+        ExitRuntime.isSuccess(exit),
+        this.fastSpanDropMs,
+      )
+    ) {
       this.push(spanToTraceRecord(this));
     }
   }
@@ -683,7 +736,12 @@ export const makeLocalFileTracer = Effect.fn("makeLocalFileTracer")(function* (
 
   return Tracer.make({
     span(spanOptions) {
-      return new LocalFileSpan(spanOptions, delegate.span(spanOptions), sink.push);
+      return new LocalFileSpan(
+        spanOptions,
+        delegate.span(spanOptions),
+        sink.push,
+        options.fastSpanDropMs ?? DEFAULT_FAST_SPAN_DROP_MS,
+      );
     },
     ...(delegate.context ? { context: delegate.context } : {}),
   });
