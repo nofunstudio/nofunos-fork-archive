@@ -28,6 +28,7 @@ import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
+import * as TerminalStatusNotifier from "./TerminalStatusNotifier.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -713,6 +714,35 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
+          case "terminal-status.notify": {
+            const request = effect.request;
+            return projectionStore.getThread(effect.threadId).pipe(
+              Effect.map((thread) => ({
+                threadTitle: thread.title,
+                projectId: thread.projectId,
+                worktreePath: thread.worktreePath,
+                providerInstanceId: thread.providerInstanceId,
+              })),
+              Effect.orElseSucceed(() => undefined),
+              Effect.flatMap((scopeFields) =>
+                TerminalStatusNotifier.deliverTerminalStatusNotification({
+                  threadId: effect.threadId,
+                  ...(request.runId === undefined ? {} : { runId: request.runId }),
+                  status: request.status,
+                  completedAt: request.completedAt,
+                  ...(scopeFields === undefined ? {} : { scopeFields }),
+                }),
+              ),
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: request.type,
+                    cause,
+                  }),
+              ),
+            );
+          }
         }
       }),
     });

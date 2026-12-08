@@ -38,6 +38,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
+import { prepareTerminalStatusEffects } from "./TerminalStatusNotifier.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
@@ -316,14 +317,19 @@ const layerBase: Layer.Layer<
     // Recorded before publication, so an interrupted publish cannot lose a committed outcome.
     const publishStoredEvents = (
       events: ReadonlyArray<OrchestrationV2StoredEvent>,
-      outcomes: ReadonlyArray<RunOutcome>,
+      applied: {
+        readonly outcomes: ReadonlyArray<RunOutcome>;
+        readonly terminalEffectCount: number;
+      },
     ) =>
-      runOutcomes
-        .record(outcomes)
-        .pipe(
-          Effect.andThen(eventStore.publishCommitted(events)),
-          Effect.andThen(publishLiveEvents(events)),
-        );
+      (applied.terminalEffectCount > 0
+        ? effectOutbox.notifyAvailable(applied.terminalEffectCount)
+        : Effect.void
+      ).pipe(
+        Effect.andThen(runOutcomes.record(applied.outcomes)),
+        Effect.andThen(eventStore.publishCommitted(events)),
+        Effect.andThen(publishLiveEvents(events)),
+      );
 
     // Serialize commit and publish; reordered publication makes clients drop earlier sequences.
     const publishLane = yield* Semaphore.make(1);
@@ -459,8 +465,13 @@ const layerBase: Layer.Layer<
           if (batch !== undefined) batch.projectedSequence = sequence;
           else yield* recordProjectedSequence(sequence);
         }
-        // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
-        return yield* runOutcomes.prepare(storedEvents);
+        // Read lineage and optional terminal-status outbox rows on this transaction's connection.
+        const terminalEffects = yield* prepareTerminalStatusEffects(sql, storedEvents);
+        if (terminalEffects.length > 0) {
+          yield* effectOutbox.enqueue(terminalEffects);
+        }
+        const outcomes = yield* runOutcomes.prepare(storedEvents);
+        return { outcomes, terminalEffectCount: terminalEffects.length };
       });
 
     // The enclosing write or commit span already traces this per-event projection merge.
@@ -511,7 +522,9 @@ const layerBase: Layer.Layer<
                 AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ${imported.nativeThreadRef.nativeId}
               LIMIT 1
             `;
-            if (owners.length > 0) return { committed: [], outcomes: [] };
+            if (owners.length > 0) {
+              return { committed: [], outcomes: { outcomes: [], terminalEffectCount: 0 } };
+            }
           }
           // Checkpoint capture can finish after a cohort writer reads its parent run.
           // Merge in this transaction so the event log and projection keep that completion.

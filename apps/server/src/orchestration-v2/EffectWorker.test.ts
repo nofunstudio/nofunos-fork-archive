@@ -29,6 +29,11 @@ import * as Ref from "effect/Ref";
 import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - isolated temp directory assertions.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - isolated temp directory assertions.
+import * as NodePath from "node:path";
 
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
@@ -40,6 +45,7 @@ import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
+import { STATUS_QUEUE_EXCLUDE_RE_ENV, STATUS_QUEUE_FILE_ENV } from "./TerminalStatusNotifier.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -89,6 +95,7 @@ function layerExecutorFor(input: {
   readonly events: Ref.Ref<ReadonlyArray<string>>;
   readonly failFirstStart?: Ref.Ref<boolean>;
   readonly threads?: Partial<ThreadManagementService.ThreadManagementService["Service"]>;
+  readonly projectionStore?: Partial<ProjectionStore.ProjectionStoreV2["Service"]>;
   readonly continueAfterRestart?: boolean;
   readonly interrupt?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["interrupt"];
   readonly rollback?: CheckpointRollbackService.CheckpointRollbackServiceV2Shape["execute"];
@@ -175,7 +182,7 @@ function layerExecutorFor(input: {
       Layer.mergeAll(
         layerDependencies,
         Layer.mock(ThreadManagementService.ThreadManagementService)(input.threads ?? {}),
-        Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)(input.projectionStore ?? {}),
         ServerSettings.layerTest(
           input.continueAfterRestart === true ? { continueThreadsAfterServerUpdate: true } : {},
         ),
@@ -837,5 +844,88 @@ it.effect.each([3, 4])(
         yield* Ref.get(events),
         processLossCount > 3 ? ["recover-child"] : ["dispatch", "recover-child"],
       );
+    }),
+);
+
+function swapStatusQueueEnv(
+  queueFile: string | undefined,
+  excludeRe: string | undefined,
+): { readonly queueFile: string | undefined; readonly excludeRe: string | undefined } {
+  const prev = {
+    queueFile: process.env[STATUS_QUEUE_FILE_ENV],
+    excludeRe: process.env[STATUS_QUEUE_EXCLUDE_RE_ENV],
+  };
+  if (queueFile === undefined) delete process.env[STATUS_QUEUE_FILE_ENV];
+  else process.env[STATUS_QUEUE_FILE_ENV] = queueFile;
+  if (excludeRe === undefined) delete process.env[STATUS_QUEUE_EXCLUDE_RE_ENV];
+  else process.env[STATUS_QUEUE_EXCLUDE_RE_ENV] = excludeRe;
+  return prev;
+}
+
+it.effect(
+  "delivers terminal-status.notify through layerExecutor and respects scope exclusion",
+  () =>
+    Effect.gen(function* () {
+      const tempRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-worker-status-"));
+      const stateDir = NodePath.join(tempRoot, "state");
+      const queueDir = NodePath.join(stateDir, "queue");
+      const queueFile = NodePath.join(queueDir, "headless");
+      NodeFS.mkdirSync(queueDir, { recursive: true, mode: 0o700 });
+      const prev = swapStatusQueueEnv(queueFile, "excluded-scope");
+      try {
+        const now = yield* DateTime.now;
+        const nowIso = DateTime.formatIso(now);
+        const events = yield* Ref.make<ReadonlyArray<string>>([]);
+        const layer = layerExecutorFor({
+          events,
+          projectionStore: {
+            getThread: (id) =>
+              Effect.succeed({
+                id,
+                title: id === threadId ? "Allowed thread" : "Excluded thread",
+                projectId: ProjectId.make("project:worker-test"),
+                worktreePath:
+                  id === threadId ? "/workspaces/allowed" : "/workspaces/excluded-scope",
+                providerInstanceId: ProviderInstanceId.make("codex"),
+              } as never),
+          },
+        });
+        yield* Effect.gen(function* () {
+          const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+          yield* executor.execute({
+            ...restartEffect(now, { type: "detach" }),
+            threadId: ThreadId.make("thread:excluded"),
+            request: {
+              type: "terminal-status.notify",
+              status: "completed",
+              runId,
+              completedAt: nowIso,
+            },
+          });
+          assert.isFalse(NodeFS.existsSync(queueFile));
+
+          yield* executor.execute({
+            ...restartEffect(now, { type: "detach" }),
+            threadId,
+            request: {
+              type: "terminal-status.notify",
+              status: "completed",
+              runId,
+              completedAt: nowIso,
+            },
+          });
+        }).pipe(Effect.provide(layer));
+
+        assert.deepEqual(JSON.parse(NodeFS.readFileSync(queueFile, "utf8")), {
+          threadId,
+          runId,
+          status: "completed",
+          completedAt: nowIso,
+          excerpt: "",
+        });
+      } finally {
+        swapStatusQueueEnv(prev.queueFile, prev.excludeRe);
+        NodeFS.rmSync(tempRoot, { recursive: true, force: true });
+      }
     }),
 );
