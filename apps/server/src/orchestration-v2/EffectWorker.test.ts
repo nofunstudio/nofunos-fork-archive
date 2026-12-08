@@ -39,6 +39,7 @@ import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -96,6 +97,7 @@ function layerExecutorFor(input: {
   readonly failFirstStart?: Ref.Ref<boolean>;
   readonly threads?: Partial<ThreadManagementService.ThreadManagementService["Service"]>;
   readonly projectionStore?: Partial<ProjectionStore.ProjectionStoreV2["Service"]>;
+  readonly projectStore?: Partial<ProjectStore.ProjectStoreV2["Service"]>;
   readonly continueAfterRestart?: boolean;
   readonly interrupt?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["interrupt"];
   readonly rollback?: CheckpointRollbackService.CheckpointRollbackServiceV2Shape["execute"];
@@ -183,6 +185,7 @@ function layerExecutorFor(input: {
         layerDependencies,
         Layer.mock(ThreadManagementService.ThreadManagementService)(input.threads ?? {}),
         Layer.mock(ProjectionStore.ProjectionStoreV2)(input.projectionStore ?? {}),
+        Layer.mock(ProjectStore.ProjectStoreV2)(input.projectStore ?? {}),
         ServerSettings.layerTest(
           input.continueAfterRestart === true ? { continueThreadsAfterServerUpdate: true } : {},
         ),
@@ -863,7 +866,7 @@ function swapStatusQueueEnv(
 }
 
 it.effect(
-  "delivers terminal-status.notify through layerExecutor and respects scope exclusion",
+  "delivers terminal-status.notify through layerExecutor, checks project scope, and fails closed on scope lookup errors",
   () =>
     Effect.gen(function* () {
       const tempRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-worker-status-"));
@@ -876,25 +879,62 @@ it.effect(
         const now = yield* DateTime.now;
         const nowIso = DateTime.formatIso(now);
         const events = yield* Ref.make<ReadonlyArray<string>>([]);
+        const allowedProjectId = ProjectId.make("project:allowed");
+        const excludedProjectId = ProjectId.make("project:private");
+        const missingProjectId = ProjectId.make("project:missing");
+        const excludedByProjectThread = ThreadId.make("thread:project-excluded");
+        const lookupErrorThread = ThreadId.make("thread:lookup-error");
+        const missingProjectThread = ThreadId.make("thread:missing-project");
+
         const layer = layerExecutorFor({
           events,
           projectionStore: {
-            getThread: (id) =>
-              Effect.succeed({
+            getThread: (id) => {
+              if (id === lookupErrorThread) {
+                return Effect.fail(
+                  new ProjectionStore.ProjectionStoreReadError({
+                    threadId: id,
+                    cause: new Error("sqlite busy"),
+                  }),
+                );
+              }
+              return Effect.succeed({
                 id,
-                title: id === threadId ? "Allowed thread" : "Excluded thread",
-                projectId: ProjectId.make("project:worker-test"),
-                worktreePath:
-                  id === threadId ? "/workspaces/allowed" : "/workspaces/excluded-scope",
+                title: "Generic title",
+                projectId:
+                  id === excludedByProjectThread
+                    ? excludedProjectId
+                    : id === missingProjectThread
+                      ? missingProjectId
+                      : allowedProjectId,
+                worktreePath: null,
                 providerInstanceId: ProviderInstanceId.make("codex"),
-              } as never),
+              } as never);
+            },
+          },
+          projectStore: {
+            get: (projectId) => {
+              if (projectId === missingProjectId) {
+                return Effect.succeedNone;
+              }
+              return Effect.succeedSome({
+                projectId,
+                title: projectId === excludedProjectId ? "Private Workspace" : "Allowed Workspace",
+                workspaceRoot:
+                  projectId === excludedProjectId
+                    ? "/workspaces/excluded-scope"
+                    : "/workspaces/allowed",
+              } as never);
+            },
           },
         });
         yield* Effect.gen(function* () {
           const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+
+          // Blocked solely by project workspaceRoot even when thread fields are generic.
           yield* executor.execute({
             ...restartEffect(now, { type: "detach" }),
-            threadId: ThreadId.make("thread:excluded"),
+            threadId: excludedByProjectThread,
             request: {
               type: "terminal-status.notify",
               status: "completed",
@@ -904,6 +944,39 @@ it.effect(
           });
           assert.isFalse(NodeFS.existsSync(queueFile));
 
+          // Scope lookup failure fails closed with OrchestrationEffectExecutionError (retryable).
+          const lookupExit = yield* Effect.exit(
+            executor.execute({
+              ...restartEffect(now, { type: "detach" }),
+              threadId: lookupErrorThread,
+              request: {
+                type: "terminal-status.notify",
+                status: "completed",
+                runId,
+                completedAt: nowIso,
+              },
+            }),
+          );
+          assert.isTrue(Exit.isFailure(lookupExit));
+          assert.isFalse(NodeFS.existsSync(queueFile));
+
+          // Missing project row also fails closed when exclude regex is configured.
+          const missingProjectExit = yield* Effect.exit(
+            executor.execute({
+              ...restartEffect(now, { type: "detach" }),
+              threadId: missingProjectThread,
+              request: {
+                type: "terminal-status.notify",
+                status: "completed",
+                runId,
+                completedAt: nowIso,
+              },
+            }),
+          );
+          assert.isTrue(Exit.isFailure(missingProjectExit));
+          assert.isFalse(NodeFS.existsSync(queueFile));
+
+          // Allowed thread + allowed project delivers atomic marker.
           yield* executor.execute({
             ...restartEffect(now, { type: "detach" }),
             threadId,
