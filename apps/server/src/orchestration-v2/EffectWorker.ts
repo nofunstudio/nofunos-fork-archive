@@ -22,12 +22,14 @@ import {
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
+import * as TerminalStatusNotifier from "./TerminalStatusNotifier.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -101,6 +103,7 @@ export const layerExecutor: Layer.Layer<
   | ThreadTitleRegenerationService.ThreadTitleRegenerationService
   | ThreadManagementService.ThreadManagementService
   | ProjectionStore.ProjectionStoreV2
+  | ProjectStore.ProjectStoreV2
   | ServerSettings.ServerSettingsService
 > = Layer.effect(
   OrchestrationEffectExecutorV2,
@@ -116,6 +119,7 @@ export const layerExecutor: Layer.Layer<
       yield* ThreadTitleRegenerationService.ThreadTitleRegenerationService;
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+    const projectStore = yield* ProjectStore.ProjectStoreV2;
     const settings = yield* ServerSettings.ServerSettingsService;
     const startRun = (
       effect: EffectOutbox.OrchestrationEffectV2,
@@ -713,6 +717,57 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
+          case "terminal-status.notify": {
+            const request = effect.request;
+            return Effect.gen(function* () {
+              const config = TerminalStatusNotifier.readTerminalStatusQueueConfig();
+              if (config === null || config.invalidExcludePattern) {
+                return;
+              }
+              if (config.excludeRegex === null) {
+                yield* TerminalStatusNotifier.deliverTerminalStatusNotification({
+                  threadId: effect.threadId,
+                  ...(request.runId === undefined ? {} : { runId: request.runId }),
+                  status: request.status,
+                  completedAt: request.completedAt,
+                });
+                return;
+              }
+              const thread = yield* projectionStore.getThread(effect.threadId);
+              const project = yield* projectStore.get(thread.projectId, { includeDeleted: true });
+              if (Option.isNone(project)) {
+                return yield* new TerminalStatusNotifier.TerminalStatusNotifyError({
+                  queueFile: config.queueFile,
+                  cause: new Error(
+                    `Missing project ${thread.projectId} for exclusion check on ${effect.threadId}`,
+                  ),
+                });
+              }
+              yield* TerminalStatusNotifier.deliverTerminalStatusNotification({
+                threadId: effect.threadId,
+                ...(request.runId === undefined ? {} : { runId: request.runId }),
+                status: request.status,
+                completedAt: request.completedAt,
+                scopeFields: {
+                  threadTitle: thread.title,
+                  projectId: thread.projectId,
+                  projectTitle: project.value.title,
+                  workspaceRoot: project.value.workspaceRoot,
+                  worktreePath: thread.worktreePath,
+                  providerInstanceId: thread.providerInstanceId,
+                },
+              });
+            }).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: request.type,
+                    cause,
+                  }),
+              ),
+            );
+          }
         }
       }),
     });
